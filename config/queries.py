@@ -1,22 +1,24 @@
+"""Default extraction queries for CLI runs. Set QUERIES_PATH to a JSON list of
+{"topic": ..., "possible_options": ...} to override."""
+
+import json
+import os
+
 QUERIES = [
-  {
-    "topic": "What were the machine learning algorithms used in this study?",
-    "possible_options": "AdaBoost, Best-first Search, Char-LSTM, GR-Learnt LSTM, LabelSpreading (RBF), Linear SVC, Logistic Regression, Naive Bayes, Random Forest, Rule-based Classifier, Semi-supervised ML, SVM, SVM-OAA"
-  },
-  {
-    "topic": "What features were used to train machine learning models in this study?",
-    "possible_options": "None"
-  },
-  {
-    "topic": "Which social network or platform was used for data collection?",
-    "possible_options": "Articles, Blogs, DWFP, Facebook, Forms, Kaggle, Magazine, News, OSAC, Tumblr, Twitter, WhatsApp, YouTube"
-  },
-  {
-    "topic": "What was the size of the analyzed dataset?",
-    "possible_options": "None"
-  },
-  {
-    "topic": "What were the performance metrics and their reported values for each machine learning model in the study?",
-    "possible_options": "Accuracy, F1 Score, MAP, MRR, NDCG, Precision, Recall, ROC-AUC"
-  }
+    {
+        "topic": "What study design was used?",
+        "possible_options": "RCT, Cohort, Case-control, Cross-sectional, Case series",
+    },
+    {
+        "topic": "What was the total sample size?",
+        "possible_options": "None",
+    },
+    {
+        "topic": "What was the primary outcome measured?",
+        "possible_options": "None",
+    },
 ]
+
+if os.getenv("QUERIES_PATH"):
+    with open(os.environ["QUERIES_PATH"], encoding="utf-8") as _f:
+        QUERIES = json.load(_f)

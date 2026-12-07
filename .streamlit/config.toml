@@ -1,0 +1,47 @@
+[server]
+address = "127.0.0.1"
+headless = true
+maxUploadSize = 200
+fileWatcherType = "none"
+runOnSave = false
+
+[browser]
+gatherUsageStats = false
+
+[client]
+toolbarMode = "minimal"
+showErrorDetails = "none"
+
+[theme]
+base = "light"
+primaryColor = "#0B6B63"
+backgroundColor = "#F5F6F7"
+secondaryBackgroundColor = "#EEF1F2"
+textColor = "#1D2933"
+borderColor = "#D8DEE3"
+linkColor = "#0B6B63"
+font = "Inter, -apple-system, 'Segoe UI', sans-serif"
+headingFont = "Inter, -apple-system, 'Segoe UI', sans-serif"
+baseFontSize = 16
+baseRadius = "8px"
+buttonRadius = "6px"
+showWidgetBorder = true
+
+orangeColor = "#A15C07"
+orangeBackgroundColor = "#FFF4D8"
+orangeTextColor = "#744210"
+
+grayBackgroundColor = "#EEF1F3"
+grayTextColor = "#52606B"
+
+greenBackgroundColor = "#E5F4ED"
+greenTextColor = "#146C4E"
+
+redBackgroundColor = "#FCEAE8"
+redTextColor = "#9F2D25"
+
+blueBackgroundColor = "#E9F1F7"
+blueTextColor = "#285E7D"
+
+[theme.sidebar]
+backgroundColor = "#EEF1F2"

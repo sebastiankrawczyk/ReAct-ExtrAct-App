@@ -1,0 +1,20 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.ruff_cache/
+
+# runs (UI runs, decisions, colours), outputs, indexes, caches, spend ledgers (paper text; never commit)
+/.runs/
+/input/
+/output/
+/storage/
+/parsed/
+
+# secrets
+.env
+.env.*
+
+# OS
+.DS_Store

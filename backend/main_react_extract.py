@@ -1,98 +1,57 @@
-import os
-import time
-import threading
-from contextlib import contextmanager
-import json
+"""ReAct-ExtrAct: a plan (paper gist, section hints, topic groups, sub-queries); per field a ReAct pass scored by a
+deterministic confidence (one expansion below 0.75); per group up to two meetings that ask for follow-up searches; up
+to two rounds of a global consistency check between fields; then the concise answer, the option codes, and
+best_context. One paper:
+
+    INPUT_PATH=./input python backend/main_react_extract.py --file paper1
+"""
+
 import argparse
-from dataclasses import dataclass, field
-from typing import List, Dict, Optional, Any, Tuple
-from concurrent.futures import ThreadPoolExecutor, as_completed
+import functools
+import json
+import os
+import re
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any, Dict, List, Optional, Tuple
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from llama_index.core import Settings
-from llama_index.llms.openai_like import OpenAILike
-from llama_index.embeddings.openai import OpenAIEmbedding
-from llama_index.llms.ollama import Ollama
-from llama_index.embeddings.ollama import OllamaEmbedding
 
-from config.config import (
-    API,
-    INPUT_PATH,
-    OUTPUT_PATH,
-    STORAGE_PATH,
-    EXECUTION_MODEL,
-    EMBEDDING_MODEL,
-    EMBEDDING_API,
-    OLLAMA_BASE_URL,
-    OLLAMA_EXECUTION_MODEL,
-    OLLAMA_EMBEDDING_MODEL,
-    CONCURRENCY as CFG_CONCURRENCY,
-)
-from config.config_keys import (
-    OPENAI_API_KEY,
-    LLAMA_CLOUD_API_KEY,
-    OPENROUTER_API_KEY,
-)
-
+from backend.common import codes_from_reply, concise_answer, has_options, paper_stems, run_all, write_baseline_like
+from config.config import CONCURRENCY, EMBEDDING_MODEL, INPUT_PATH, OUTPUT_PATH, PARSE_PATH, STORAGE_PATH
 from config.queries import QUERIES
-from utils.VectorQueryEngineCreator import VectorQueryEngineCreator
+from utils import llm_slot, log_error, models, ordered_map
+from utils.docling_index import DoclingQueryEngineCreator
+from utils.react_agent_utils import PLANNER_HEURISTICS, ToolLibrary, _synthesize_answer
+from utils.SectionClassifier import SectionClassifier, heading_key
 from utils.TokenTracker import TokenTracker
-from utils.SectionClassifier import SectionClassifier
-
-# Reuse core building blocks from heavyweight implementation
-from utils.react_agent_utils import (
-    ToolLibrary,
-    AgentState,
-    _synthesize_answer,
-    PLANNER_HEURISTICS,
-)
 from utils.TraceRecorder import TraceRecorder
 
-#s
+GROUP_MAX_WORKERS = int(os.getenv("GROUP_MAX_WORKERS", "2"))  # groups of one paper in parallel
+# fields of one group in parallel; also the headings, the follow-ups of a meeting or a consistency round, and
+# the final per-field calls. 1 runs every stage serially.
+TOPIC_MAX_WORKERS = int(os.getenv("TOPIC_MAX_WORKERS", "4"))
+# llm_slot (utils): at most GLOBAL_MAX_WORKERS (8) LLM calls in flight in the whole process
+LLM_KWARGS = {"temperature": 0.0, "additional_kwargs": {"seed": 7}}  # B12 (2025 set neither)
+THRESHOLD = 0.75  # confidence below it: one expansion; below it in a meeting: a follow-up is enforced
+POOL = 10  # the answer prompt shows at most ten chunks (_synthesize_answer); B9: a field keeps all ten as evidence
+NO_TRACE = TraceRecorder()  # records nothing
+
+
 # ---------------------------------------------
-# A. Document IO Utilities (reuse minimal helpers)
+# A. Sections: heading -> category, references filtered out
 # ---------------------------------------------
 
-# Concurrency caps (environment-overridable)
-GROUP_MAX_WORKERS = int(os.getenv("GROUP_MAX_WORKERS", "2"))  # concurrent groups per file
-TOPIC_MAX_WORKERS = int(os.getenv("TOPIC_MAX_WORKERS", "4"))  # concurrent topics per group
-
-# Global cap for LLM calls (hard upper bound across whole process)
-GLOBAL_MAX_WORKERS = int(os.getenv("GLOBAL_MAX_WORKERS", "8"))
-try:
-    _GLOBAL_LLM_SEM = threading.BoundedSemaphore(GLOBAL_MAX_WORKERS)
-    @contextmanager
-    def llm_slot():
-        _GLOBAL_LLM_SEM.acquire()
-        try:
-            yield
-        finally:
-            try:
-                _GLOBAL_LLM_SEM.release()
-            except Exception:
-                pass
-except Exception:
-    @contextmanager
-    def llm_slot():
-        yield
-
-def _persist_dir_for(file_stem: str) -> str:
-    return os.path.join(STORAGE_PATH, f"{file_stem}_vector_index")
-
-
-def _read_text_file(path: str) -> str:
+def _index_file(file_stem: str, name: str) -> str:
+    """raw_markdown.md or section_tree.md of the paper's index (utils/docling_index.py)."""
     try:
-        with open(path, "r", encoding="utf-8") as f:
+        with open(os.path.join(STORAGE_PATH, f"{file_stem}_vector_index", name), "r", encoding="utf-8") as f:
             return f.read()
     except Exception:
         return ""
-
-
-def _read_section_tree(file_stem: str) -> str:
-    return _read_text_file(os.path.join(_persist_dir_for(file_stem), "section_tree.md"))
-
-
-def _read_raw_markdown(file_stem: str) -> str:
-    return _read_text_file(os.path.join(_persist_dir_for(file_stem), "raw_markdown.md"))
 
 
 def _normalize(s: str) -> str:
@@ -100,198 +59,67 @@ def _normalize(s: str) -> str:
 
 
 def _normalize_category_name(name: str) -> str:
+    """Singular -> the classifier's plural (method -> methods)."""
     n = _normalize(name)
-    # map common singulars to canonical plurals used by SectionClassifier
-    if n == "method":
-        return "methods"
-    if n == "experiment":
-        return "experiments"
-    if n == "result":
-        return "results"
-    return n
-def _is_reference_like(section_text: str, section_category: Optional[str]) -> bool:
-    sec = _normalize(section_text)
-    cat = _normalize(section_category or "")
-    bad_keys = [
-        "related work",
-        "reference",
-        "references",
-        "bibliograph",
-        "acknowledg",
-        "appendix",
-        "keyword",
-        "index term",
-        "subject descriptor",
-    ]
-    if any(k in sec for k in bad_keys):
-        return True
-    if any(k in cat for k in bad_keys):
-        return True
-    return False
+    return {"method": "methods", "experiment": "experiments", "result": "results"}.get(n, n)
+
+
+REFERENCE_LIKE = ["related work", "reference", "references", "bibliograph", "acknowledg", "appendix", "keyword", "index term", "subject descriptor"]  # fmt: skip
+
+
+def _is_reference_like(section_text: str, section_category: Optional[str], section_path: str = "") -> bool:
+    """Fix 3: the whole heading path is checked, so a subsection of Related Work is reference-like too."""
+    return any(k in _normalize(s) for s in (section_text, section_category or "", section_path) for k in REFERENCE_LIKE)
 
 
 def _filter_non_reference(results: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    out: List[Dict[str, Any]] = []
-    for r in results or []:
-        if _is_reference_like(r.get("section") or "", r.get("section_category")):
-            continue
-        out.append(r)
-    return out
-
-
-def _to_baseline_compatible_results(file_stem: str, topics: List[str], payload: Dict[str, Any]) -> List[Dict[str, Any]]:
-    topic_to_options = {q.get("topic", ""): q.get("possible_options", "None") for q in QUERIES}
-    def _assign_code_llm(topic: str, full_answer: str, concise_answer: str, possible_options: str) -> str:
-        if str(possible_options).lower() == "none":
-            return ""
-        prompt = f"""
-        Your task is to extract and return only the CODES from the provided options that appear in the given answer.
-
-        Topic: {topic}
-        Answer (full):
-        {full_answer}
-
-        Answer (concise):
-        {concise_answer}
-
-        Options (each may be CODE or "CODE | DEFINITION"):
-        {possible_options}
-
-        Requirements:
-        - Match by either code or definition, but output ONLY the codes.
-        - Return a comma-separated string of matching codes (e.g., "RF, LR").
-        - Do not add any extra text.
-        """.strip()
-        try:
-            raw = f"{Settings.llm.complete(prompt)!s}"
-        except Exception:
-            return ""
-        alias_to_code: Dict[str, str] = {}
-        for seg in str(possible_options).split(','):
-            part = seg.strip()
-            if not part:
-                continue
-            if '|' in part:
-                left, right = part.split('|', 1)
-                code = left.strip()
-                definition = right.strip()
-            else:
-                code = part.strip()
-                definition = ""
-            if code:
-                alias_to_code[code.lower()] = code
-            if definition:
-                alias_to_code[definition.lower()] = code
-        chosen: List[str] = []
-        for token in raw.split(','):
-            key = token.strip().lower()
-            code = alias_to_code.get(key)
-            if code and code not in chosen:
-                chosen.append(code)
-        return ", ".join(chosen)
-    out: List[Dict[str, Any]] = []
-    for t in topics:
-        ent = payload.get(t, {}) or {}
-        best_ctx_list = ent.get("best_context") or []
-        # Fallback: derive from evidence if best_context missing
-        if not best_ctx_list:
-            ev = ent.get("evidence") or []
-            best_ctx_list = [{
-                "text": r.get("text", ""),
-                "score": r.get("score"),
-                "page": r.get("page"),
-                "section": r.get("section"),
-            } for r in ev[:5]]
-        # ensure list type
-        if isinstance(best_ctx_list, dict):
-            best_ctx_list = [best_ctx_list]
-        best_context_serialized: List[Dict[str, Any]] = []
-        for c in best_ctx_list[:5]:
-            best_context_serialized.append({
-                "context": (c.get("context") or c.get("text") or ""),
-                "score": c.get("score"),
-                "page": c.get("page"),
-                "section": c.get("section"),
-            })
-        out.append({
-            "query": {"topic": t, "possible_options": topic_to_options.get(t, "None")},
-            "question": t,
-            "answer": ent.get("answer", ""),
-            "answer_concise": ent.get("concise_answer", ""),
-            "code": _assign_code_llm(t, ent.get("answer", ""), ent.get("concise_answer", ""), topic_to_options.get(t, "None")),
-            "best_context": best_context_serialized,
-        })
-    return out
-
+    return [r for r in results or [] if not _is_reference_like(r.get("section") or "", r.get("section_category"), r.get("section_path") or "")]  # fmt: skip
 
 
 def _build_section_category_map(file_stem: str) -> Dict[str, Dict[str, str]]:
-    """Create a mapping from normalized heading → {raw, category}."""
-    tree_path = os.path.join(_persist_dir_for(file_stem), "section_tree.md")
-    clf = SectionClassifier(use_llm_fallback=True)
-    return clf.classify_tree_file(tree_path)
+    """Normalized heading -> {raw, category}, from section_tree.md (TOPIC_MAX_WORKERS headings at a time)."""
+    path = os.path.join(STORAGE_PATH, f"{file_stem}_vector_index", "section_tree.md")
+    return SectionClassifier(use_llm_fallback=True).classify_tree_file(path, workers=TOPIC_MAX_WORKERS)
 
 
-def _map_section_to_category(section_text: str, heading_map: Dict[str, Dict[str, str]]) -> Optional[str]:
-    sec = _normalize(section_text)
+KEYWORD_CATEGORIES = [("method", "methods"), ("experiment", "experiments"), ("result", "results"), ("evaluation", "evaluation"),
+                      ("dataset", "dataset"), ("data set", "dataset"), ("data", "data"), ("related work", "related work"),
+                      ("reference", "references"), ("bibliograph", "references"), ("acknowledg", "acknowledgments"), ("appendix", "appendix")]  # fmt: skip
+
+
+def _keyed(heading_map: Dict[str, Dict[str, str]]) -> Dict[str, Dict[str, str]]:
+    """The heading map keyed by heading_key (made once per paper, not per chunk)."""
+    return {heading_key(k): v for k, v in heading_map.items()}
+
+
+def _map_section_to_category(section_text: str, heading_map: Dict[str, Dict[str, str]], keyed: Optional[Dict[str, Dict[str, str]]] = None) -> Optional[str]:  # fmt: skip
+    """The exact heading first, then a heading containing it (or contained), then keywords. Fix 2: both sides are
+    compared as heading_key (markers and section_tree.md's " (page N)" removed); 2025 compared "posts" with
+    "posts (page 2)", so no heading ever matched exactly. `keyed`: _keyed(heading_map), if made already."""
+    sec = heading_key(section_text)
     if not sec:
         return None
-    # exact match first
-    if sec in heading_map:
-        return heading_map[sec].get("category")
-    # try contains or prefix match
-    for k, v in heading_map.items():
-        if not k:
-            continue
-        if k in sec or sec in k:
+    keyed = _keyed(heading_map) if keyed is None else keyed
+    if sec in keyed:
+        return keyed[sec].get("category")
+    for k, v in keyed.items():
+        if k and (k in sec or sec in k):
             return v.get("category")
-    # simple keyword fallbacks aligned with classifier
-    if "method" in sec:
-        return "methods"
-    if "experiment" in sec:
-        return "experiments"
-    if "result" in sec:
-        return "results"
-    if "evaluation" in sec:
-        return "evaluation"
-    if "dataset" in sec or "data set" in sec:
-        return "dataset"
-    if "data" in sec:
-        return "data"
-    if "related work" in sec:
-        return "related work"
-    if "reference" in sec or "bibliograph" in sec:
-        return "references"
-    if "acknowledg" in sec:
-        return "acknowledgments"
-    if "appendix" in sec:
-        return "appendix"
-    return None
+    return next((cat for kw, cat in KEYWORD_CATEGORIES if kw in sec), None)
 
 
-class AnnotatedToolLibrary:
-    """
-    Wrapper over ToolLibrary that annotates each result with a canonical
-    section category using SectionClassifier-derived heading map.
-    """
-
-    def __init__(self, base_tools: ToolLibrary, heading_map: Dict[str, Dict[str, str]]):
-        self._base = base_tools
-        self._heading_map = heading_map or {}
-
-    def query_document(self, *args, **kwargs) -> Dict[str, Any]:
-        out = self._base.query_document(*args, **kwargs)
-        results = list((out or {}).get("results") or [])
-        for r in results:
-            if "section_category" not in r:
-                r["section_category"] = _map_section_to_category(r.get("section", ""), self._heading_map)
-        out["results"] = results
-        return out
-
-    def validate_answer(self, *args, **kwargs) -> Dict[str, Any]:
-        return self._base.validate_answer(*args, **kwargs)
+def _json_object(raw: str) -> Dict[str, Any]:
+    """The JSON object in a model reply (from its first '{' to its last '}')."""
+    s, e = raw.find("{"), raw.rfind("}")
+    data = json.loads(raw[s : e + 1] if s != -1 and e > s else raw)
+    if not isinstance(data, dict):
+        raise ValueError("not a JSON object")
+    return data
 
 
+# ---------------------------------------------
+# B. Planner (priority, section hints, groups, sub-queries)
+# ---------------------------------------------
 
 def _extract_gist(llm, raw_md_text: str) -> str:
     sample = raw_md_text[:18000]
@@ -304,25 +132,16 @@ def _extract_gist(llm, raw_md_text: str) -> str:
         {sample}
     """.strip()
     try:
-        with llm_slot():
+        with llm_slot:
             return f"{llm.complete(prompt)!s}".strip()
     except Exception as e:
-        try:
-            print(f"[llm-error] gist failed: {e}")
-        except Exception:
-            pass
-        # fallback to first lines of markdown
-        return " ".join((sample or "").splitlines()[:5])[:600]
+        print(f"[llm-error] gist failed: {e}")
+        return " ".join((sample or "").splitlines()[:5])[:600]  # the first lines of the paper
 
-
-# ---------------------------------------------
-# B. Enhanced Planner (priority + avoid + groups)
-# ---------------------------------------------
 
 def _plan_topics_enhanced(llm, file_stem: str, topics: List[str]) -> Dict[str, Any]:
-    section_tree = _read_section_tree(file_stem)
-    raw_md = _read_raw_markdown(file_stem)
-    gist = _extract_gist(llm, raw_md)
+    section_tree = _index_file(file_stem, "section_tree.md")
+    gist = _extract_gist(llm, _index_file(file_stem, "raw_markdown.md"))
 
     prompt = f"""
     {PLANNER_HEURISTICS}
@@ -353,146 +172,129 @@ def _plan_topics_enhanced(llm, file_stem: str, topics: List[str]) -> Dict[str, A
     }}
     """.strip()
 
+    raw = None
     try:
-        with llm_slot():
+        with llm_slot:
             raw = f"{llm.complete(prompt)!s}".strip()
+        data = _json_object(raw)
     except Exception as e:
-        try:
+        if raw is None:  # the call failed (a reply that is not JSON is no error: an empty plan)
             print(f"[llm-error] planner failed: {e}")
-        except Exception:
-            pass
-        raw = "{}"
-    start = raw.find('{'); end = raw.rfind('}')
-    json_str = raw[start:end+1] if start != -1 and end != -1 and end > start else raw
-
-    data: Dict[str, Any]
-    try:
-        data = json.loads(json_str)
-    except Exception:
         data = {}
 
-    # Defaults and normalization
-    prefer_default = ["method", "approach", "experiment", "result", "evaluation", "dataset", "conclusion"]
-    avoid_sections_default = ["related work", "references", "acknowledgment", "appendix", "bibliograph"]
-
-    order = data.get("order") if isinstance(data.get("order"), list) else list(topics)
-    avoid_topics = data.get("avoid_topics") if isinstance(data.get("avoid_topics"), list) else []
-    groups = data.get("groups") if isinstance(data.get("groups"), list) else []
     qbt = data.get("queries_by_topic") if isinstance(data.get("queries_by_topic"), dict) else {}
     queries_by_topic: Dict[str, List[str]] = {}
-    for t in topics:
+    for t in topics:  # the sub-queries of every field (at least the field itself), each once
         arr = qbt.get(t) if isinstance(qbt.get(t), list) else []
-        if not arr:
-            arr = [t]
-        seen: set = set(); seq: List[str] = []
-        for q in arr:
-            qn = str(q)
-            if qn not in seen:
-                seen.add(qn); seq.append(qn)
-        queries_by_topic[t] = seq
-
+        queries_by_topic[t] = list(dict.fromkeys(str(q) for q in arr or [t]))
     return {
         "gist": gist,
-        "guide": {"prefer": data.get("prefer") or prefer_default, "avoid": data.get("avoid_sections") or avoid_sections_default},
-        "section_tree": section_tree,
-        "raw_md_present": bool(raw_md),
-        "order": order,
-        "groups": groups,
-        "avoid_topics": avoid_topics,
+        "guide": {
+            "prefer": data.get("prefer") or ["method", "approach", "experiment", "result", "evaluation", "dataset", "conclusion"],
+            "avoid": data.get("avoid_sections") or ["related work", "references", "acknowledgment", "appendix", "bibliograph"],
+        },
+        "order": data.get("order") if isinstance(data.get("order"), list) else list(topics),
+        "groups": data.get("groups") if isinstance(data.get("groups"), list) else [],
         "queries_by_topic": queries_by_topic,
     }
 
 
+def _field_key(text: str) -> str:
+    return " ".join(re.findall(r"[a-z0-9]+", str(text or "").lower()))
+
+
+def _match_field(item: Any, topics: List[str]) -> Optional[str]:
+    """The field a planner string stands for: the same text, the same words, or (unambiguously) most of its words."""
+    if not isinstance(item, str):
+        return None
+    if item in topics:
+        return item
+    key = _field_key(item)
+    same = next((t for t in topics if _field_key(t) == key), None)
+    if same is not None:
+        return same
+    words = set(key.split())
+    scored = sorted(((len(words & tw) / len(words | tw), t) for t in topics if words and (tw := set(_field_key(t).split()))), reverse=True)  # fmt: skip
+    if scored and scored[0][0] >= 0.5 and (len(scored) == 1 or scored[1][0] < scored[0][0]):
+        return scored[0][1]
+    return None
+
+
+def _map_plan_to_fields(plan: Dict[str, Any], topics: List[str]) -> List[str]:
+    """B3: the plan's order and groups with reworded fields mapped back; every field the plan left out is appended to
+    the order (in the fields' own order). Returns the fields to run. (queries_by_topic is keyed by the fields already.)"""
+    order: List[str] = []
+    for item in plan.get("order") or []:
+        t = _match_field(item, topics)
+        if t and t not in order:
+            order.append(t)
+    order += [t for t in topics if t not in order]
+    groups = [list(dict.fromkeys(m for m in (_match_field(x, topics) for x in g) if m)) for g in plan.get("groups") or [] if isinstance(g, list)]  # fmt: skip
+    plan["order"], plan["groups"] = order, [g for g in groups if g]
+    return order
+
+
 # ---------------------------------------------
-# C. Grouped Agent Execution
+# C. Grouped agent execution
 # ---------------------------------------------
 
+def _chunk_key(r: Dict[str, Any]) -> Tuple[str, Any]:
+    """A chunk's identity: its node id, else its first 200 characters."""
+    nid = r.get("node_id")
+    return ("id", nid) if nid is not None else ("text", (r.get("text") or "")[:200].strip().lower())
+
+
 def _uniq_results(results: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    seen_ids = set(); seen_txt = set(); out = []
+    """Each chunk once (the first)."""
+    seen, out = set(), []
     for r in results:
-        nid = r.get("node_id")
-        t = (r.get("text") or "")[:200]
-        key_txt = t.strip().lower()
-        if nid is not None:
-            if nid in seen_ids:
-                continue
-            seen_ids.add(nid); out.append(r); continue
-        if key_txt in seen_txt:
-            continue
-        seen_txt.add(key_txt); out.append(r)
+        if (k := _chunk_key(r)) not in seen:
+            seen.add(k)
+            out.append(r)
     return out
 
 
-def _deterministic_confidence(answer: str, evidence: List[Dict[str, Any]], prefer_hints: List[str], avoid_hints: List[str]) -> Tuple[float, str]:
+def _pool(prev: List[Dict[str, Any]], new: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """A follow-up's chunks: the field's evidence, then the new ones. B9: the evidence is cut from its end (its
+    lowest-ranked chunks) so that every new chunk still fits in the ten the prompt shows."""
+    seen = {_chunk_key(r) for r in prev}
+    fresh = [r for r in _uniq_results(new) if _chunk_key(r) not in seen]
+    return _uniq_results(prev[: max(0, POOL - len(fresh))] + fresh)
+
+
+def _deterministic_confidence(answer: str, evidence: List[Dict[str, Any]], prefer_hints: List[str], avoid_hints: List[str]) -> Tuple[float, str]:  # fmt: skip
+    """0.5 + 0.4 x (strong share) - 0.1 x (weak share), at most 0.95; an empty answer 0.2. Per chunk (the first eight,
+    each weighted by its word count, at most 120): signal = 0.5 x section (+1 preferred, -1 avoided) + 0.35 x retrieval
+    score (relative to the best) + 0.15 x share of the answer's words in it; a signal >= 0 is strong, else weak."""
     if not (answer or "").strip():
         return 0.2, "empty answer → 0.2"
-    # normalize hints to canonical categories
     prefer_cats = [_normalize_category_name(h) for h in (prefer_hints or [])]
     avoid_cats = [_normalize_category_name(h) for h in (avoid_hints or [])]
+    ans_tokens = {t for t in str(answer).lower().split() if len(t) > 2}
+    max_score = max((float(r.get("score") or 0.0) for r in evidence or []), default=0.0)
 
-    # Precompute lexical tokens from answer and (light) topic proxy from first sentence of answer
-    ans_tokens = set([t for t in (str(answer or "").lower().split()) if len(t) > 2])
-
-    # Prepare normalization for retrieval score
-    raw_scores = [float(r.get("score") or 0.0) for r in (evidence or [])]
-    max_score = max(raw_scores) if raw_scores else 0.0
-
-    total_cap_tokens = 0.0
-    strong_weight = 0.0
-    weak_weight = 0.0
-
-    details = []
+    total_cap_tokens = strong_weight = weak_weight = 0.0
     for r in (evidence or [])[:8]:
         txt = str(r.get("text") or "")
-        # Cap per-snippet token influence to avoid one long chunk dominating
         tokens = min(120, max(1, len(txt.split())))
         total_cap_tokens += tokens
-
         sec_cat = _normalize_category_name(r.get("section_category") or "")
         sec_txt = _normalize(r.get("section") or "")
         is_preferred = bool(sec_cat and any(pc in sec_cat for pc in prefer_cats)) or any(ph in sec_txt for ph in prefer_cats)
         is_avoided = bool(sec_cat and any(ac in sec_cat for ac in avoid_cats)) or any(ah in sec_txt for ah in avoid_cats)
-
-        # Retrieval score normalized
-        rscore = float(r.get("score") or 0.0)
-        rnorm = (rscore / max_score) if max_score > 0 else 0.0
-
-        # Lexical overlap with answer
-        ev_tokens = set([t for t in txt.lower().split() if len(t) > 2])
-        overlap_ans = 0.0
-        if ans_tokens:
-            overlap_ans = len(ans_tokens & ev_tokens) / max(1.0, float(len(ans_tokens)))
-
-        # Section-based signal: +1 for preferred, -1 for avoided, neutral 0 otherwise
-        sec_signal = (1.0 if is_preferred else 0.0) - (1.0 if is_avoided else 0.0)
-
-        # Combine signals (weights tuned conservatively)
-        # Emphasize section match and retrieval score; include lexical grounding
-        signal = 0.50 * sec_signal + 0.35 * rnorm + 0.15 * overlap_ans
-
+        rnorm = (float(r.get("score") or 0.0) / max_score) if max_score > 0 else 0.0
+        ev_tokens = {t for t in txt.lower().split() if len(t) > 2}
+        overlap_ans = len(ans_tokens & ev_tokens) / max(1.0, float(len(ans_tokens))) if ans_tokens else 0.0
+        signal = 0.50 * ((1.0 if is_preferred else 0.0) - (1.0 if is_avoided else 0.0)) + 0.35 * rnorm + 0.15 * overlap_ans
         if signal >= 0:
             strong_weight += tokens * signal
         else:
             weak_weight += tokens * (-signal)
 
-        details.append({
-            "sec_cat": sec_cat,
-            "section": sec_txt,
-            "tokens": tokens,
-            "rnorm": round(rnorm, 3),
-            "overlap": round(overlap_ans, 3),
-            "sec_signal": sec_signal,
-            "signal": round(signal, 3),
-        })
-
     denom = max(1.0, strong_weight + weak_weight)
     frac_strong = min(1.0, strong_weight / denom)
     frac_weak = min(1.0, weak_weight / denom)
-
-    # Base 0.5, boost by strong, penalize by weak; keep within [0, 0.95]
-    score = 0.5 + 0.4 * frac_strong - 0.1 * frac_weak
-    score = max(0.0, min(0.95, score))
-
+    score = max(0.0, min(0.95, 0.5 + 0.4 * frac_strong - 0.1 * frac_weak))
     log = (
         f"conf=0.5+0.4*{frac_strong:.2f}-0.1*{frac_weak:.2f}→{score:.2f} "
         f"[cap_tokens={int(total_cap_tokens)}, strong_w={strong_weight:.1f}, weak_w={weak_weight:.1f}]"
@@ -500,318 +302,99 @@ def _deterministic_confidence(answer: str, evidence: List[Dict[str, Any]], prefe
     return score, log
 
 
-def _select_best_context(answer: str, topic: str, evidence: List[Dict[str, Any]], prefer_hints: List[str], avoid_hints: List[str]) -> List[Dict[str, Any]]:
-    if not evidence:
-        return []
-    ans_tokens = set([t for t in (str(answer or "").lower().split()) if len(t) > 2])
-    topic_tokens = set([t for t in (str(topic or "").lower().split()) if len(t) > 2])
-    prefer_cats = set(_normalize_category_name(p) for p in (prefer_hints or []))
-    avoid_cats = set(_normalize_category_name(a) for a in (avoid_hints or []))
-    # normalize retrieval scores for combination
-    raw_scores = [float(r.get("score") or 0.0) for r in evidence]
-    max_score = max(raw_scores) if raw_scores else 0.0
-    scored: List[Tuple[float, Dict[str, Any]]] = []
-    for r in evidence:
-        txt = str(r.get("text") or "").lower()
-        ev_tokens = set([t for t in txt.split() if len(t) > 2])
-        # lexical overlap with answer and topic
-        common_ans = len(ans_tokens & ev_tokens)
-        common_topic = len(topic_tokens & ev_tokens)
-        overlap = 0.0
-        if ans_tokens:
-            overlap += common_ans / max(1.0, float(len(ans_tokens)))
-        if topic_tokens:
-            overlap += 0.5 * (common_topic / max(1.0, float(len(topic_tokens))))
-        # retrieval score normalized
-        rscore = float(r.get("score") or 0.0)
-        rnorm = (rscore / max_score) if max_score > 0 else 0.0
-        # section preference bonus
-        sec_cat = _normalize_category_name(r.get("section_category") or "")
-        sec_txt = _normalize(r.get("section") or "")
-        bonus = 0.0
-        if sec_cat and sec_cat in prefer_cats:
-            bonus += 0.1
-        if any(p in sec_txt for p in prefer_cats if p):
-            bonus += 0.05
-        if sec_cat and sec_cat in avoid_cats:
-            bonus -= 0.05
-        if any(a in sec_txt for a in avoid_cats if a):
-            bonus -= 0.03
-        # total combined score
-        # Increase emphasis on embedding similarity vs lexical overlap
-        total = 0.35 * overlap + 0.55 * rnorm + 0.10 * bonus
-        scored.append((total, r))
-    scored.sort(key=lambda x: x[0], reverse=True)
-    return [r for _, r in scored[:5]]
+def _excerpts(results: List[Dict[str, Any]], n: int) -> List[Dict[str, Any]]:
+    """Trace only: each chunk's node id (full text: the index's docstore.json), page, section and a 300-char excerpt."""
+    keys = ("node_id", "page", "score", "section", "section_path", "section_category")
+    return [{**{k: r.get(k) for k in keys}, "excerpt": (r.get("text") or "")[:300]} for r in results[:n]]
 
 
-def _process_topic_with_tools(tools: AnnotatedToolLibrary, topic: str, topic_idx: int, qlist: List[str], prefer: List[str], avoid: List[str], trace=None) -> Tuple[str, Dict[str, Any]]:
-    search_term = qlist[0] if qlist else topic
-    section_hint = None
-    params = {"search_term": search_term, "section": section_hint}
+def _shown(merged_all: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Trace only: the chunks an answer prompt showed."""
+    return _excerpts(_filter_non_reference(merged_all), POOL)
 
-    # First pass: conservative top_k=5
-    obs_main = tools.query_document(**params, first_pass=True, top_k=5)
-    params_b = dict(params); params_b["section"] = None
-    obs_b = tools.query_document(**params_b, first_pass=True, top_k=5)
-    merged_all = _uniq_results((obs_main.get("results", []) or []) + (obs_b.get("results", []) or []))
-    merged = _filter_non_reference(list(merged_all))
-    contexts = [r.get("text", "") for r in merged]
-    with llm_slot():
-        answer = _synthesize_answer(Settings.llm, topic, contexts)
-    evidence = merged[:5]
-    # Compute confidence on unfiltered evidence to capture weak (e.g., references) signal
+
+def _trace_ans(result: Dict[str, Any]) -> Dict[str, Any]:
+    return {"answer": result["answer"], "confidence": result["confidence"], "confidence_log": result["confidence_log"]}
+
+
+def _answer(topic: str, merged_all: List[Dict[str, Any]], prefer: List[str], avoid: List[str]) -> Dict[str, Any]:
+    """One answer from the chunks (references filtered out), and its confidence over the unfiltered ones (so that a
+    reference-heavy pool scores low). B9: the evidence kept is every chunk the answer saw (up to ten)."""
+    merged = _filter_non_reference(merged_all)
+    with llm_slot:
+        answer = _synthesize_answer(Settings.llm, topic, [r.get("text", "") for r in merged])
     conf, clog = _deterministic_confidence(answer, merged_all[:8], prefer, avoid)
-    try:
-        if trace is not None:
-            trace.record(
-                "initial_answer",
-                {
-                    "topic": topic,
-                    "query": search_term,
-                    "results": [
-                        {
-                            "score": r.get("score"),
-                            "section": r.get("section"),
-                            "excerpt": (r.get("text") or "")[:300],
-                        }
-                        for r in merged[:8]
-                    ],
-                    "answer_preview": (answer or "")[:600],
-                    "confidence": conf,
-                    "confidence_log": clog,
-                },
-                topic=topic,
-                step="initial",
-            )
-    except Exception:
-        pass
+    return {"answer": answer, "confidence": conf, "confidence_log": clog, "evidence": merged[:POOL], "validated": conf >= THRESHOLD}  # fmt: skip
 
-    # One-step expansion if below threshold: expand neighborhood via higher top_k
-    if conf < 0.75:
-        obs_exp = tools.query_document(search_term, section=section_hint, top_k=12, first_pass=False)
-        merged2_all = _uniq_results(merged_all + (obs_exp.get("results", []) or []))
-        merged2 = _filter_non_reference(list(merged2_all))
-        contexts = [r.get("text", "") for r in merged2]
-        with llm_slot():
-            answer = _synthesize_answer(Settings.llm, topic, contexts)
-        evidence = merged2[:5]
-        conf, clog = _deterministic_confidence(answer, merged2_all[:8], prefer, avoid)
-        try:
-            if trace is not None:
-                trace.record(
-                    "expansion_update",
-                    {
-                        "topic": topic,
-                        "query": search_term,
-                        "results": [
-                            {
-                                "score": r.get("score"),
-                                "section": r.get("section"),
-                                "excerpt": (r.get("text") or "")[:300],
-                            }
-                            for r in merged2[:10]
-                        ],
-                        "answer_preview": (answer or "")[:600],
-                        "confidence": conf,
-                        "confidence_log": clog,
-                    },
-                    topic=topic,
-                    step="expand",
-                )
-        except Exception:
-            pass
 
-    result = {
-        "answer": answer,
-        "confidence": conf,
-        "confidence_log": clog,
-        "evidence": evidence,
-        "best_context": _select_best_context(answer, topic, evidence, prefer, avoid),
-        "validated": conf >= 0.75,
-    }
-    try:
-        if trace is not None:
-            trace.record(
-                "topic_result",
-                {
-                    "topic": topic,
-                    "result": {
-                        "answer_preview": (result.get("answer") or "")[:600],
-                        "confidence": result.get("confidence"),
-                        "validated": result.get("validated"),
-                    },
-                },
-                topic=topic,
-                step="topic_final",
-            )
-    except Exception:
-        pass
+def _process_topic_with_tools(tools: ToolLibrary, topic: str, qlist: List[str], prefer: List[str], avoid: List[str], trace=NO_TRACE) -> Tuple[str, Dict[str, Any]]:  # fmt: skip
+    search_term = qlist[0] if qlist else topic
+    # B5: the first search is restricted to the planner's preferred sections, the second is the whole paper (2025 set
+    # the hint to None, so both were the same search and the answer saw five chunks, not up to ten)
+    hint = [p for p in (prefer or []) if isinstance(p, str) and p.strip()] or None
+    first = tools.query_document(search_term, section=hint, first_pass=True, top_k=5)["results"]
+    second = tools.query_document(search_term, section=None, first_pass=True, top_k=5)["results"]
+    merged_all = _uniq_results(first + second)
+    result = _answer(topic, merged_all, prefer, avoid)
+    trace.record("initial_answer", {"topic": topic, "query": search_term, "section_hint": hint, "results": _shown(merged_all), **_trace_ans(result)},  # fmt: skip
+                 topic=topic, step="initial")
+
+    if result["confidence"] < THRESHOLD:  # one expansion: 12 more chunks of the whole paper
+        merged_all = _uniq_results(merged_all + tools.query_document(search_term, section=None, top_k=12, first_pass=False)["results"])  # fmt: skip
+        result = _answer(topic, merged_all, prefer, avoid)
+        trace.record("expansion_update", {"topic": topic, "query": search_term, "results": _shown(merged_all), **_trace_ans(result)}, topic=topic, step="expand")  # fmt: skip
+
+    trace.record("topic_result", {"topic": topic, "result": {"answer": result["answer"], "confidence": result["confidence"], "validated": result["validated"]}},  # fmt: skip
+                 topic=topic, step="topic_final")
     return topic, result
 
 
-def _split_list_items(text: str) -> List[str]:
-    if not text:
-        return []
-    raw = text.strip()
-    # try common bullet/separator patterns
-    seps = ["\n- ", "\n* ", "\n• ", "\n", ";", ","]
-    candidates: List[str] = []
-    for sep in seps:
-        if sep in raw:
-            candidates = [p.strip(" -•*\t ") for p in raw.split(sep) if p.strip()]
-            break
-    if not candidates:
-        candidates = [raw]
-    out: List[str] = []
-    seen: set = set()
-    for c in candidates:
-        k = c.lower()
-        if k not in seen and c:
-            seen.add(k)
-            out.append(c)
-    return out
+def _kept(new: Dict[str, Any], prev: Dict[str, Any]) -> bool:
+    """A follow-up's answer replaces the field's unless its confidence is lower (or the field had no answer)."""
+    return new["confidence"] >= (prev.get("confidence") or 0.0) or (not prev.get("answer") and bool(new["answer"]))
 
 
-def _has_inconsistency(a: str, b: str) -> bool:
-    la = _split_list_items(a)
-    lb = _split_list_items(b)
-    if len(la) <= 1 and len(lb) <= 1:
-        sa = (a or "").strip()
-        sb = (b or "").strip()
-        return bool(sa and sb and sa != sb)
-    return len(la) != len(lb) or (set(x.lower() for x in la) != set(y.lower() for y in lb))
+def _follow_up(tools: ToolLibrary, step: str, topic: str, search_term: str, asked: str, note: Dict[str, Any], prev: Dict[str, Any], prefer: List[str], avoid: List[str], trace) -> Optional[Dict[str, Any]]:  # fmt: skip
+    """One follow-up search for a field: a group meeting's (step "followup") or the global consistency check's
+    ("consistency"). Six chunks are added to the field's evidence and the field answered again; the new result is
+    returned if kept, else None. B6: the confidence is traced either way."""
+    merged_all = _pool(prev.get("evidence") or [], tools.query_document(search_term, section=None, top_k=6, first_pass=False)["results"])  # fmt: skip
+    new = _answer(topic, merged_all, prefer, avoid)
+    kept = _kept(new, prev)
+    shown = _shown(merged_all)
+    trace.record("confidence", {"topic": topic, "step": step, "query": str(asked)[:300], "search_term": search_term, "confidence": new["confidence"], "confidence_log": new["confidence_log"],
+                                "previous": prev.get("confidence"), "kept": kept, "answer": new["answer"], "results": shown}, topic=topic, step=step)  # fmt: skip
+    if not kept:
+        return None
+    trace.record(f"{step}_update", {"topic": topic, **note, "search_term": search_term, "results": shown, **_trace_ans(new)}, topic=topic, step=step)  # fmt: skip
+    return new
 
 
-def _refine_due_to_inconsistency(tools: ToolLibrary, topic: str, current_answer: str, counterpart_answer: str) -> Dict[str, Any]:
-    section_hint = None
-    subqs = [
-        f"{topic} exact list",
-        f"{topic} reconcile: {current_answer} vs {counterpart_answer}",
-    ]
-    best_merge: List[Dict[str, Any]] = []
-    for q in subqs:
-        obs = tools.query_document(q, section=section_hint, top_k=5, first_pass=False)
-        best_merge = _uniq_results(best_merge + (obs.get("results", []) or []))
-    evidence = best_merge[:5]
-    # Verify the existing answer without changing it
-    with llm_slot():
-        verdict = tools.validate_answer(topic, current_answer)
-    conf = 0.85 if verdict.get("supported") else (0.5 if current_answer else 0.2)
-    merged_ev = (verdict.get("evidence") or [])[:4]
-    if len(merged_ev) < 4:
-        merged_ev.extend(evidence[: max(0, 4 - len(merged_ev))])
-    return {"answer": current_answer, "confidence": conf, "evidence": merged_ev, "validated": verdict.get("supported", False)}
+def _to_claim(text: str) -> str:
+    """The first sentence (up to 200 characters) of an answer, as the meeting's claim card."""
+    tx = (text or "").strip().replace("\n", " ")
+    sep_idx = tx.find(".")
+    return tx[: sep_idx + 1] if 0 < sep_idx <= 200 else tx[:200]
 
-def _merge_results(base: Dict[str, Any], extra: Dict[str, Any]) -> Dict[str, Any]:
-    out = dict(base or {})
-    # preserve original answer
-    out["answer"] = (base or {}).get("answer") or (extra or {}).get("answer") or ""
-    # merge evidence with dedupe
-    ev_a = list((base or {}).get("evidence") or [])
-    ev_b = list((extra or {}).get("evidence") or [])
-    merged = _uniq_results(ev_a + ev_b)
-    out["evidence"] = merged[:5]
-    # confidence: take the max
-    out["confidence"] = max(float((base or {}).get("confidence") or 0.0), float((extra or {}).get("confidence") or 0.0))
-    # validated if either is validated
-    out["validated"] = bool((base or {}).get("validated") or (extra or {}).get("validated"))
-    # track number of consistency checks
-    checks = int((base or {}).get("consistency_checks") or 0)
-    out["consistency_checks"] = checks + 1
-    return out
 
-def run_agent_grouped(file_stem: str, query_engine, topics: List[str], plan: Dict[str, Any], out_dir: Optional[str] = None, trace=None) -> Dict[str, Any]:
-    # Build section classification map and annotated tool wrapper
-    heading_map = _build_section_category_map(file_stem)
-    tools = AnnotatedToolLibrary(ToolLibrary(query_engine), heading_map)
-    state = AgentState(
-        file_stem=file_stem,
-        topics=topics,
-        gist=plan.get("gist", ""),
-        guide=plan.get("guide", {"prefer": [], "avoid": []}),
-        max_steps=24,
-        queries_by_topic=plan.get("queries_by_topic", {}),
-    )
-
-    # Prepare groups: prioritize the provided topics order; don't re-derive from plan to avoid mismatches
-    ordered = list(topics)
-    # Do not exclude topics based on avoid list during execution; use avoid only as guidance
-    avoid_topics = set()
-    base_groups: List[List[str]] = []
-    raw_groups = plan.get("groups") or []
-    for g in raw_groups:
-        if not isinstance(g, list):
-            continue
-        gg = [t for t in g if t in topics]
-        if gg:
-            base_groups.append(gg)
-    # Add any remaining topics (preserving order) as singleton groups
-    covered = {t for grp in base_groups for t in grp}
-    for t in ordered:
-        if t in covered or t not in topics:
-            continue
-        base_groups.append([t])
-    # Fallback: if planner groups resolved to nothing, run all topics as one group
-    if not base_groups:
-        base_groups = [ordered]
-
-    def _run_group(grp: List[str]) -> Dict[str, Dict[str, Any]]:
-        group_results: Dict[str, Dict[str, Any]] = {}
-        # Initial per-topic runs (single-step expansion if needed)
-        with ThreadPoolExecutor(max_workers=min(TOPIC_MAX_WORKERS, max(1, len(grp)))) as pool:
-            futs = {}
-            for idx, t in enumerate(grp):
-                qlist = plan.get("queries_by_topic", {}).get(t, [t])
-                futs[pool.submit(
-                    _process_topic_with_tools,
-                    tools,
-                    t,
-                    idx,
-                    qlist,
-                    plan.get("guide", {}).get("prefer", []),
-                    plan.get("guide", {}).get("avoid", []),
-                    trace,
-                )] = t
-            for fut in as_completed(futs):
-                t = futs[fut]
-                try:
-                    k, v = fut.result()
-                    group_results[k] = v
-                except Exception:
-                    group_results[t] = {"answer": "", "confidence": 0.0, "evidence": [], "validated": False}
-
-        # ReAct-style reconciliation within the group (max 2 rounds)
-        def _meeting_and_followups(round_idx: int) -> Dict[str, str]:
-            def _to_claim(text: str) -> str:
-                tx = (text or "").strip().replace("\n", " ")
-                # take first sentence or first ~200 chars as a concise claim
-                sep_idx = tx.find('.')
-                if 0 < sep_idx <= 200:
-                    return tx[:sep_idx+1]
-                return tx[:200]
-
-            topics_desc: List[str] = []
-            topic_to_evsecs: Dict[str, List[str]] = {}
-            low_conf_or_avoid: Dict[str, bool] = {}
-            avoid_hints = [(_normalize_category_name(a) or "") for a in (plan.get("guide", {}).get("avoid", []) or [])]
-            for t in grp:
-                res = group_results.get(t) or {}
-                ev_secs: List[str] = []
-                for e in (res.get("evidence") or [])[:3]:
-                    cat = e.get("section_category") or _map_section_to_category(e.get("section"), heading_map) or ""
-                    if cat:
-                        ev_secs.append(_normalize_category_name(cat))
-                topic_to_evsecs[t] = ev_secs
-                conf_val = float(res.get("confidence") or 0.0)
-                # mark if all anchors belong to avoided sections or confidence is low
-                all_avoid = bool(ev_secs) and all(any(a in (sec or "") for a in avoid_hints) for sec in ev_secs)
-                low_conf_or_avoid[t] = (conf_val < 0.75) or all_avoid
-                topics_desc.append(
-                    f"Topic: {t}\nClaim: {_to_claim(res.get('answer',''))}\nConfidence: {conf_val:.2f}\nEvidenceAnchors: {', '.join([s for s in ev_secs if s])}"
-                )
-            topics_block = "\n\n".join(topics_desc)
-            prompt = f"""
+def _meeting_and_followups(round_idx: int, grp: List[str], group_results: Dict[str, Dict[str, Any]], avoid: List[str], trace) -> Dict[str, str]:  # fmt: skip
+    """A group meeting: the chair (the model) sees each field's claim, confidence and evidence categories and proposes
+    at most one follow-up query per field. None proposed: a follow-up is enforced for every field with a low confidence
+    or evidence only from avoided sections."""
+    topics_desc: List[str] = []
+    needs_check: Dict[str, bool] = {}
+    avoid_hints = [_normalize_category_name(a) or "" for a in (avoid or [])]
+    for t in grp:
+        res = group_results.get(t) or {}
+        ev_secs = [_normalize_category_name(e["section_category"]) for e in (res.get("evidence") or [])[:3] if e.get("section_category")]
+        conf_val = float(res.get("confidence") or 0.0)
+        all_avoid = bool(ev_secs) and all(any(a in (sec or "") for a in avoid_hints) for sec in ev_secs)
+        needs_check[t] = conf_val < THRESHOLD or all_avoid
+        topics_desc.append(
+            f"Topic: {t}\nClaim: {_to_claim(res.get('answer',''))}\nConfidence: {conf_val:.2f}\nEvidenceAnchors: {', '.join([s for s in ev_secs if s])}"
+        )
+    topics_block = "\n\n".join(topics_desc)
+    prompt = f"""
             You are chairing a fast reconciliation meeting (round {round_idx+1}).
             Compare concise claim cards, confidence, and evidence anchors (section categories).
 
@@ -834,446 +417,294 @@ def run_agent_grouped(file_stem: str, query_engine, topics: List[str], plan: Dic
             Items:
             {topics_block}
             """.strip()
-            try:
-                with llm_slot():
-                    raw = f"{Settings.llm.complete(prompt)!s}".strip()
-                s = raw.find('{'); e = raw.rfind('}')
-                j = raw[s:e+1] if s != -1 and e != -1 and e > s else raw
-                data = json.loads(j)
-            except Exception:
-                data = {"issues": [], "followups": {}}
-            fups = data.get("followups") if isinstance(data.get("followups"), dict) else {}
-            out: Dict[str, str] = {}
-            for t in grp:
-                v = fups.get(t)
-                if isinstance(v, str) and v.strip():
-                    out[t] = v.strip()
-            # Enforce a follow-up if confidence is low or anchors are suspicious (avoided sections)
-            if not out:
-                enforced: Dict[str, str] = {}
-                for t in grp:
-                    if low_conf_or_avoid.get(t):
-                        # simple targeted prompt to bias retrieval towards preferred sections
-                        enforced[t] = f"verify {t} exact details in Methods/Results (units, thresholds, scope)"
-                out = enforced or out
-            try:
-                if trace is not None:
-                    trace.record(
-                        "meeting_round",
-                        {
-                            "round": round_idx + 1,
-                            "group": list(grp),
-                            "proposed_followups": out,
-                        },
-                        step="meeting",
-                    )
-            except Exception:
-                pass
-            return out
+    try:
+        with llm_slot:
+            raw = f"{Settings.llm.complete(prompt)!s}".strip()
+        data = _json_object(raw)
+    except Exception as e:
+        log_error(f"meeting chair round {round_idx+1}", e)
+        data = {}
+    fups = data.get("followups") if isinstance(data.get("followups"), dict) else {}
+    out = {t: fups[t].strip() for t in grp if isinstance(fups.get(t), str) and fups[t].strip()}
+    chair_proposed = bool(out)
+    if not out:
+        out = {t: f"verify {t} exact details in Methods/Results (units, thresholds, scope)" for t in grp if needs_check[t]}
+    trace.record("meeting_round", {"round": round_idx + 1, "group": list(grp), "issues": data.get("issues"), "chair_proposed": chair_proposed,
+                                   "proposed_followups": out}, step="meeting")  # fmt: skip
+    return out
 
-        for ridx in range(2):
-            followups = _meeting_and_followups(ridx)
+
+SEPARATORS = ("\n- ", "\n* ", "\n• ", "\n", ";", ",")  # the first one found splits the answer
+
+
+def _split_list_items(text: str) -> List[str]:
+    """An answer as its list items (each once, ignoring case)."""
+    raw = (text or "").strip()
+    sep = next((s for s in SEPARATORS if s in raw), None)
+    first: Dict[str, str] = {}
+    for c in ([p.strip(" -•*\t ") for p in raw.split(sep) if p.strip()] if sep else []) or [raw]:
+        if c:
+            first.setdefault(c.lower(), c)
+    return list(first.values())
+
+
+def _has_inconsistency(a: str, b: str) -> bool:
+    """Two answers disagree: different single answers, or different lists (length or items, ignoring case)."""
+    la, lb = _split_list_items(a), _split_list_items(b)
+    if len(la) <= 1 and len(lb) <= 1:
+        sa, sb = (a or "").strip(), (b or "").strip()
+        return bool(sa and sb and sa != sb)
+    return len(la) != len(lb) or {x.lower() for x in la} != {y.lower() for y in lb}
+
+
+def _context(r: Dict[str, Any]) -> Dict[str, Any]:
+    return {"context": r.get("text", ""), "score": r.get("score"), "page": r.get("page"), "section": r.get("section")}
+
+
+def _answer_guided_context(tools: ToolLibrary, topic: str, v: Dict[str, Any]) -> None:
+    """best_context, as in 2025 (B10 off): the field's evidence plus six chunks retrieved with its concise answer,
+    ranked by 0.6 x word overlap with the concise answer + 0.4 x retrieval score; the top five are shown to a human
+    reviewer as the passage to check the answer against. A chunk whose section names references scores 0."""
+    ca = v.get("concise_answer") or ""
+    found = tools.query_document(ca or topic, section=None, top_k=6, first_pass=False)["results"]
+    union_all = _uniq_results(list(v.get("evidence") or []) + found)
+    v["_union_evidence"] = union_all[:50]
+    ca_tokens = {tok for tok in ca.lower().split() if len(tok) > 2}
+
+    def score(r: Dict[str, Any]) -> float:
+        txt = str(r.get("text") or "").lower()
+        if not txt or "reference" in (r.get("section") or "").lower():
+            return 0.0
+        overlap = len(ca_tokens & {tok for tok in txt.split() if len(tok) > 2}) / max(1.0, float(len(ca_tokens))) if ca_tokens else 0.0
+        return 0.6 * overlap + 0.4 * float(r.get("score") or 0.0)
+
+    v["best_context"] = [_context(r) for r in sorted(union_all, key=score, reverse=True)[:5]]
+    v["all_context"] = [{**_context(r), "context": (r.get("text") or "")[:500]} for r in union_all[:20]]
+
+
+def run_agent_grouped(file_stem: str, query_engine, topics: List[str], plan: Dict[str, Any], out_dir: Optional[str] = None, trace=NO_TRACE, heading_map: Optional[Dict[str, Dict[str, str]]] = None) -> Dict[str, Any]:  # fmt: skip
+    """`plan` as _map_plan_to_fields left it (its groups: non-empty lists of the fields). `heading_map`: the paper's
+    _build_section_category_map, if made already (process_file makes it while the planner runs). Every parallel stage
+    takes its inputs before it starts and its results are applied in the fields' order, so its outcome does not
+    depend on which call finishes first."""
+    heading_map = _build_section_category_map(file_stem) if heading_map is None else heading_map
+    keyed = _keyed(heading_map)
+    tools = ToolLibrary(query_engine, category_of=lambda sec: _map_section_to_category(sec, heading_map, keyed))
+    prefer, avoid = plan.get("guide", {}).get("prefer", []), plan.get("guide", {}).get("avoid", [])
+    qbt = plan.get("queries_by_topic", {})
+
+    # the planner's groups, then every other field alone
+    groups: List[List[str]] = [list(g) for g in plan.get("groups") or []]
+    covered = {t for g in groups for t in g}
+    groups += [[t] for t in topics if t not in covered]
+
+    def _run_group(grp: List[str]) -> Dict[str, Dict[str, Any]]:
+        first = dict(run_all(lambda t: _process_topic_with_tools(tools, t, qbt.get(t, [t]), prefer, avoid, trace)[1], grp,
+                             min(TOPIC_MAX_WORKERS, len(grp)), lambda t: f"first answer {t[:60]!r}"))  # fmt: skip
+        group_results = {t: first[t] if t in first else {"answer": "", "confidence": 0.0, "evidence": [], "validated": False} for t in grp}  # fmt: skip
+
+        def _meeting_follow_up(item: Tuple[str, str]) -> Optional[Dict[str, Any]]:
+            t, q = item
+            try:
+                return _follow_up(tools, "followup", t, f"{t} {q}", q, {"followup_query": q}, group_results.get(t, {}), prefer, avoid, trace)  # fmt: skip
+            except Exception as e:
+                log_error(f"meeting follow-up {t[:60]!r}", e)
+                return None
+
+        for ridx in range(2):  # at most two meetings; a meeting's follow-ups each touch only their own field
+            followups = _meeting_and_followups(ridx, grp, group_results, avoid, trace)
             if not followups:
                 break
-            # Execute follow-ups serially per topic (fast) to avoid API spikes
-            for t, q in followups.items():
-                try:
-                    obs = tools.query_document(f"{t} {q}", section=None, top_k=6, first_pass=False)
-                    merged_all = _uniq_results((group_results.get(t, {}).get("evidence") or []) + (obs.get("results", []) or []))
-                    merged = _filter_non_reference(list(merged_all))
-                    contexts = [r.get("text", "") for r in merged]
-                    with llm_slot():
-                        ans = _synthesize_answer(Settings.llm, t, contexts)
-                    ev = merged[:5]
-                    conf, clog = _deterministic_confidence(ans, merged_all[:8], plan.get("guide", {}).get("prefer", []), plan.get("guide", {}).get("avoid", []))
-                    prev = group_results.get(t, {})
-                    if conf >= (prev.get("confidence") or 0.0) or (not prev.get("answer") and ans):
-                        group_results[t] = {
-                            "answer": ans,
-                            "confidence": conf,
-                            "confidence_log": clog,
-                            "evidence": ev,
-                            "best_context": _select_best_context(ans, t, ev, plan.get("guide", {}).get("prefer", []), plan.get("guide", {}).get("avoid", [])),
-                            "validated": conf >= 0.75,
-                        }
-                        try:
-                            if trace is not None:
-                                trace.record(
-                                    "followup_update",
-                                    {
-                                        "topic": t,
-                                        "followup_query": q,
-                                        "results": [
-                                            {
-                                                "score": r.get("score"),
-                                                "section": r.get("section"),
-                                                "excerpt": (r.get("text") or "")[:300],
-                                            }
-                                            for r in merged[:8]
-                                        ],
-                                        "answer_preview": (ans or "")[:600],
-                                        "confidence": conf,
-                                        "confidence_log": clog,
-                                    },
-                                    topic=t,
-                                    step="followup",
-                                )
-                        except Exception:
-                            pass
-                except Exception:
-                    continue
+            for t, new in zip(followups, ordered_map(_meeting_follow_up, followups.items(), TOPIC_MAX_WORKERS)):
+                if new:
+                    group_results[t] = new
         return group_results
 
-    # Execute groups concurrently; topics inside each group are processed concurrently by _run_group
-    group_results_list: List[Dict[str, Dict[str, Any]]] = []
-    with ThreadPoolExecutor(max_workers=min(GROUP_MAX_WORKERS, max(1, len(base_groups)))) as pool:
-        futs = {pool.submit(_run_group, grp): tuple(grp) for grp in base_groups if grp}
-        for fut in as_completed(futs):
-            try:
-                group_results_list.append(fut.result())
-            except Exception:
-                group_results_list.append({})
-
-    # Merge and persist
     results_map: Dict[str, Dict[str, Any]] = {}
-    for gm in group_results_list:
-        results_map.update(gm)
+    for _, group_results in run_all(_run_group, groups, min(GROUP_MAX_WORKERS, max(1, len(groups))), lambda g: f"group {list(g)}"):  # fmt: skip
+        results_map.update(group_results)
     if out_dir:
-        try:
-            for t, v in results_map.items():
-                if t in ordered:
-                    with open(os.path.join(out_dir, f"topic_{ordered.index(t):02d}.json"), "w", encoding="utf-8") as f:
-                        json.dump({"topic": t, "result": v}, f, ensure_ascii=False, indent=2)
-        except Exception:
-            pass
+        for t, v in results_map.items():
+            if t in topics:
+                with open(os.path.join(out_dir, f"topic_{topics.index(t):02d}.json"), "w", encoding="utf-8") as f:
+                    json.dump({"topic": t, "result": v}, f, ensure_ascii=False, indent=2)
 
-    # Board-wide quick consistency check (non-destructive; at most 2 rounds with deterministic confidence)
+    # global consistency check: two fields whose answers disagree are each searched again with the other's answer
     payload = {t: results_map.get(t, {}) for t in topics}
+
+    def _consistency_follow_up(item: Tuple[str, str]) -> Optional[Dict[str, Any]]:
+        t, counterpart = item
+        try:
+            note = {"counterpart_answer_preview": (counterpart or "")[:300]}
+            return _follow_up(tools, "consistency", t, f"{t} reconcile {counterpart}", counterpart, note, payload.get(t, {}), prefer, avoid, trace)  # fmt: skip
+        except Exception as e:
+            log_error(f"global validation {t[:60]!r}", e)
+            return None
+
     for _ in range(2):
         to_refine: Dict[str, str] = {}
-        valid_keys = [k for k, v in payload.items() if (v or {}).get("answer")]
-        for i in range(len(valid_keys)):
-            for j in range(i + 1, len(valid_keys)):
-                ki, kj = valid_keys[i], valid_keys[j]
-                ai = (payload.get(ki, {}).get("answer") or "")
-                aj = (payload.get(kj, {}).get("answer") or "")
-                if not ai or not aj:
-                    continue
-                if _has_inconsistency(ai, aj):
-                    to_refine.setdefault(ki, aj)
-                    to_refine.setdefault(kj, ai)
+        answered = [t for t, v in payload.items() if (v or {}).get("answer")]
+        for i, ki in enumerate(answered):
+            for kj in answered[i + 1 :]:
+                if _has_inconsistency(payload[ki]["answer"], payload[kj]["answer"]):
+                    to_refine.setdefault(ki, payload[kj]["answer"])
+                    to_refine.setdefault(kj, payload[ki]["answer"])
         if not to_refine:
             break
-        # Single follow-up per item, recompute deterministic confidence
-        for t, counterpart in to_refine.items():
-            try:
-                obs = tools.query_document(f"{t} reconcile {counterpart}", section=None, top_k=6, first_pass=False)
-                merged_all = _uniq_results((payload.get(t, {}).get("evidence") or []) + (obs.get("results", []) or []))
-                merged = _filter_non_reference(list(merged_all))
-                contexts = [r.get("text", "") for r in merged]
-                with llm_slot():
-                    ans = _synthesize_answer(Settings.llm, t, contexts)
-                ev = merged[:5]
-                conf, clog = _deterministic_confidence(ans, merged_all[:8], plan.get("guide", {}).get("prefer", []), plan.get("guide", {}).get("avoid", []))
-                prev = payload.get(t, {})
-                if conf >= (prev.get("confidence") or 0.0) or (not prev.get("answer") and ans):
-                    payload[t] = {
-                        "answer": ans,
-                        "confidence": conf,
-                        "confidence_log": clog,
-                        "evidence": ev,
-                        "best_context": _select_best_context(ans, t, ev, plan.get("guide", {}).get("prefer", []), plan.get("guide", {}).get("avoid", [])),
-                        "validated": conf >= 0.75,
-                    }
-                    try:
-                        if trace is not None:
-                            trace.record(
-                                "consistency_update",
-                                {
-                                    "topic": t,
-                                    "counterpart_answer_preview": (counterpart or "")[:300],
-                                    "results": [
-                                        {
-                                            "score": r.get("score"),
-                                            "section": r.get("section"),
-                                            "excerpt": (r.get("text") or "")[:300],
-                                        }
-                                        for r in merged[:8]
-                                    ],
-                                    "answer_preview": (ans or "")[:600],
-                                    "confidence": conf,
-                                    "confidence_log": clog,
-                                },
-                                topic=t,
-                                step="consistency",
-                            )
-                    except Exception:
-                        pass
-            except Exception:
-                continue
+        # a round's follow-ups read only their own field and the counterparts taken above; applied after all of them
+        for t, new in zip(to_refine, ordered_map(_consistency_follow_up, to_refine.items(), TOPIC_MAX_WORKERS)):
+            if new:
+                payload[t] = new
 
-    # Final succinct summarization per topic referencing the original query
-    def _summarize(topic: str, answer: str) -> str:
-        if not (answer or "").strip():
-            return ""
-        prompt = f"""
-                Provide a concise answer to the topic using the provided text.
-
-                Topic: {topic}
-                Text: {answer}
-
-                Requirements:
-                - If the topic implies an enumeration (e.g., "list/which/name/keywords/methods/algorithms/etc."), output ONLY a comma-separated list of the items (short words or phrases), no extra words.
-                - Otherwise, output ONLY a single short sentence or phrase directly answering the topic.
-                - Do not add any prefixes, labels, or explanations.
-                - Return just the answer as plain text.
-                """.strip()
+    def _final(t: str) -> None:  # each field's own entry only
+        v = payload[t]
+        answer = v.get("answer", "")
+        if (answer or "").strip():
+            with llm_slot:
+                v["concise_answer"] = concise_answer(Settings.llm, t, answer, fallback=answer)
+        else:
+            v["concise_answer"] = ""
+        trace.record("final", {"topic": t, "answer": answer, "concise": v["concise_answer"], "confidence": v.get("confidence"),
+                               "validated": v.get("validated"), "evidence": _excerpts(v.get("evidence") or [], POOL)}, topic=t, step="final")  # fmt: skip
         try:
-            with llm_slot():
-                return f"{Settings.llm.complete(prompt)!s}".strip()
-        except Exception:
-            return answer
-    for t, v in payload.items():
-        v["concise_answer"] = _summarize(t, v.get("answer", ""))
-        try:
-            if trace is not None:
-                trace.record(
-                    "final",
-                    {
-                        "topic": t,
-                        "answer": v.get("answer", ""),
-                        "concise": v.get("concise_answer", ""),
-                        "confidence": v.get("confidence"),
-                        "validated": v.get("validated"),
-                        "evidence": [
-                            {
-                                "score": r.get("score"),
-                                "section": r.get("section"),
-                                "excerpt": (r.get("text") or "")[:300],
-                            }
-                            for r in (v.get("evidence") or [])[:5]
-                        ],
-                    },
-                    topic=t,
-                    step="final",
-                )
-        except Exception:
-            pass
+            _answer_guided_context(tools, t, v)
+        except Exception as e:
+            log_error(f"best_context {t[:60]!r}", e)
 
-        # Final best_context re-rank mirroring react_meetings (strictly over union of seen evidence + one concise-answer retrieval)
-        try:
-            ca = v.get("concise_answer") or ""
-            obs_final = tools.query_document(ca or t, section=None, top_k=6, first_pass=False)
-            union_prev = list(v.get("evidence") or [])
-            union_all = _uniq_results(union_prev + (obs_final.get("results", []) or []))
-            # Optional: retain union snapshot for future diagnostics
-            v["_union_evidence"] = union_all[:50]
-            def _score_meetings_style(r: Dict[str, Any]) -> float:
-                txt = str(r.get("text") or "").lower()
-                if not txt or ("reference" in (r.get("section") or "").lower()):
-                    return 0.0
-                ca_tokens = set([tok for tok in (ca.lower().split()) if len(tok) > 2])
-                ev_tokens = set([tok for tok in txt.split() if len(tok) > 2])
-                overlap = len(ca_tokens & ev_tokens) / max(1.0, float(len(ca_tokens))) if ca_tokens else 0.0
-                rscore = float(r.get("score") or 0.0)
-                return 0.6 * overlap + 0.4 * rscore
-            ranked = sorted((_ for _ in union_all), key=_score_meetings_style, reverse=True)
-            v["best_context"] = [{
-                "context": r.get("text", ""),
-                "score": r.get("score"),
-                "page": r.get("page"),
-                "section": r.get("section"),
-            } for r in ranked[:5]]
-            v["all_context"] = [{
-                "context": (r.get("text") or "")[:500],
-                "score": r.get("score"),
-                "page": r.get("page"),
-                "section": r.get("section"),
-            } for r in union_all[:20]]
-        except Exception:
-            pass
-
-    return {"extracted_data": payload, "gist": state.gist}
+    ordered_map(_final, list(payload), TOPIC_MAX_WORKERS)
+    return {"extracted_data": payload, "gist": plan.get("gist", "")}
 
 
 # ---------------------------------------------
-# D. Main Entrypoint
+# D. Output and entrypoint
 # ---------------------------------------------
+
+def _assign_code_llm(topic: str, full_answer: str, concise_answer: str, possible_options: str) -> str:
+    if not has_options(possible_options):
+        return ""
+    prompt = f"""
+        Your task is to extract and return only the CODES from the provided options that appear in the given answer.
+
+        Topic: {topic}
+        Answer (full):
+        {full_answer}
+
+        Answer (concise):
+        {concise_answer}
+
+        Options (each may be CODE or "CODE | DEFINITION"):
+        {possible_options}
+
+        Requirements:
+        - Match by either code or definition, but output ONLY the codes.
+        - Return a comma-separated string of matching codes (e.g., "RF, LR").
+        - Do not add any extra text.
+        """.strip()
+    try:
+        with llm_slot:
+            raw = f"{Settings.llm.complete(prompt)!s}"
+    except Exception as e:
+        log_error(f"codes {topic[:60]!r}", e)
+        return ""
+    return codes_from_reply(raw, possible_options)
+
+
+def _to_baseline_compatible_results(topics: List[str], payload: Dict[str, Any]) -> List[Dict[str, Any]]:
+    options = {q.get("topic", ""): q.get("possible_options", "None") for q in QUERIES}
+
+    def _codes(t: str) -> str:
+        ent = payload.get(t) or {}
+        return _assign_code_llm(t, ent.get("answer", ""), ent.get("concise_answer", ""), options.get(t, "None"))
+
+    out = []
+    for t, code in zip(topics, ordered_map(_codes, topics, TOPIC_MAX_WORKERS)):  # the fields' code calls in parallel
+        ent = payload.get(t) or {}
+        best = ent.get("best_context") or [_context(r) for r in (ent.get("evidence") or [])[:5]]
+        out.append({
+            "query": {"topic": t, "possible_options": options.get(t, "None")},
+            "question": t,
+            "answer": ent.get("answer", ""),
+            "answer_concise": ent.get("concise_answer", ""),
+            "code": code,
+            "best_context": best[:5],
+        })
+    return out
+
+
+def _select_topics(spec: Optional[str]) -> List[str]:
+    """--topics: comma-separated indices or substrings; none matched: all."""
+    all_topics = [q.get("topic", "") for q in QUERIES]
+    selected: List[str] = []
+    for tok in (t.strip() for t in str(spec or "").split(",") if t.strip()):
+        if tok.isdigit():
+            selected += all_topics[int(tok) : int(tok) + 1]
+        else:
+            selected += [t for t in all_topics if tok.lower() in t.lower()]
+    return list(dict.fromkeys(selected)) or all_topics
+
+
+def process_file(file_stem: str, topics: List[str], output_path: str, recorder: TraceRecorder) -> None:
+    print(f"\nProcessing file: {file_stem}")
+    query_engine = DoclingQueryEngineCreator(INPUT_PATH, STORAGE_PATH, PARSE_PATH, EMBEDDING_MODEL, response_mode="compact").get_query_engine(file_stem)  # fmt: skip
+    trace = recorder.for_file(file_stem)
+    headings = None
+    if TOPIC_MAX_WORKERS > 1:  # F10 while the gist and the planner run (section_tree.md is written with the index)
+        bg = ThreadPoolExecutor(max_workers=1)
+        headings = bg.submit(_build_section_category_map, file_stem)
+        bg.shutdown(wait=False)
+    print(f"[plan] {file_stem}: planning extraction strategy")
+    plan = _plan_topics_enhanced(Settings.llm, file_stem, topics)
+    print(f"[plan] {file_stem}: groups={len(plan['groups'])} order_len={len(plan['order'])}")
+    trace.record("plan", {"order": plan["order"], "groups": plan["groups"], "queries_by_topic": plan["queries_by_topic"],
+                          "prefer": plan["guide"]["prefer"], "avoid": plan["guide"]["avoid"], "gist": plan["gist"] or ""}, step="plan")  # fmt: skip
+    out_dir = os.path.join(output_path, file_stem)
+    os.makedirs(out_dir, exist_ok=True)
+    ordered = _map_plan_to_fields(plan, topics)
+    print(f"[execute] {file_stem}: executing queries — please wait…")
+    result = run_agent_grouped(file_stem, query_engine, ordered, plan, out_dir=out_dir, trace=trace, heading_map=headings.result() if headings else None)  # fmt: skip
+    payload = result["extracted_data"]
+    print(f"[result] {file_stem}: answered_topics={sum(1 for v in payload.values() if (v or {}).get('answer'))}/{len(ordered)}")
+    res_path = os.path.join(out_dir, f"{file_stem}_result.json")
+    with open(res_path, "w", encoding="utf-8") as f:
+        json.dump(result, f, ensure_ascii=False, indent=2)
+    print(f"[save] wrote {res_path}")
+    print(f"[save] wrote {write_baseline_like(out_dir, file_stem, _to_baseline_compatible_results(ordered, payload))}")
+
 
 def main():
     parser = argparse.ArgumentParser(description="ReAct Extract Pipeline")
-    parser.add_argument("--file", dest="file_stem", type=str, default=None, help="Specific PDF stem to process (e.g., '[52] 3-691-698')")
+    parser.add_argument("--file", dest="file_stem", type=str, default=None, help="One paper: a PDF stem in INPUT_PATH or a parse in PARSE_PATH (e.g. paper1)")
     parser.add_argument("--topics", dest="topics", type=str, default=None, help="Comma-separated topic indices or substrings to filter")
     parser.add_argument("--concurrency", dest="concurrency", type=int, default=None, help="Max PDFs to process concurrently")
     args = parser.parse_args()
     start = time.time()
 
-    if API == "openrouter":
-        print(f"Using OpenRouter execution model: {EXECUTION_MODEL} [REACT_EXTRACT]")
-        Settings.llm = OpenAILike(
-            model=EXECUTION_MODEL,
-            api_base="https://openrouter.ai/api/v1",
-            api_key=OPENROUTER_API_KEY,
-            is_chat_model=True,
-        )
-    elif API == "ollama":
-        exec_model = OLLAMA_EXECUTION_MODEL or EXECUTION_MODEL
-        print(f"Using Ollama execution model: {exec_model} @ {OLLAMA_BASE_URL} [REACT_EXTRACT]")
-        Settings.llm = Ollama(model=exec_model, base_url=OLLAMA_BASE_URL)
-    else:
-        raise ValueError("Unsupported API. Choose 'openrouter' or 'ollama'.")
-
-    if EMBEDDING_API == "openai":
-        Settings.embed_model = OpenAIEmbedding(
-            model=EMBEDDING_MODEL,
-            api_base="https://api.openai.com/v1",
-            api_key=OPENAI_API_KEY,
-        )
-    elif EMBEDDING_API == "ollama":
-        emb_model = OLLAMA_EMBEDDING_MODEL or EMBEDDING_MODEL
-        Settings.embed_model = OllamaEmbedding(model_name=emb_model, base_url=OLLAMA_BASE_URL)
-    else:
-        raise ValueError("Unsupported EMBEDDING_API. Choose 'openai' or 'ollama'.")
-
-    # Quick environment checks
-    try:
-        print(f"[check] api={API} emb_api={EMBEDDING_API} exec_model={EXECUTION_MODEL} emb_model={EMBEDDING_MODEL}")
-        print(f"[check] keys: OPENROUTER={bool(OPENROUTER_API_KEY)} OPENAI={bool(OPENAI_API_KEY)} LLAMA_CLOUD={bool(LLAMA_CLOUD_API_KEY)}")
-    except Exception:
-        pass
-
+    models.configure("REACT_EXTRACT", **LLM_KWARGS)
     tracker = TokenTracker()
     tracker.install()
-
-    run_tag = "react_extract"
-    output_path = os.path.join(OUTPUT_PATH, f"{time.strftime('%Y.%m.%d_%H.%M.%S')}_{run_tag}")
+    available = paper_stems()
+    if args.file_stem:  # a PDF in INPUT_PATH or a parse in PARSE_PATH
+        known = args.file_stem in available or os.path.exists(os.path.join(PARSE_PATH, f"{args.file_stem}.json"))
+        files = [args.file_stem] if known else []
+    else:
+        files = available
+    if not files:
+        print(f"No paper matched (--file={args.file_stem}, INPUT_PATH={INPUT_PATH}, PARSE_PATH={PARSE_PATH}). Available examples: {', '.join(available[:5])}")  # fmt: skip
+        return
+    output_path = os.path.join(OUTPUT_PATH, f"{time.strftime('%Y.%m.%d_%H.%M.%S')}_react_extract")
     os.makedirs(output_path, exist_ok=True)
     recorder = TraceRecorder(output_path)
-
-    files = [os.path.splitext(f)[0] for f in os.listdir(INPUT_PATH) if f.lower().endswith('.pdf')]
-    if args.file_stem:
-        files = [f for f in files if f == args.file_stem]
-        if not files:
-            print(f"No file matched --file={args.file_stem}. Available examples: {', '.join(sorted(files)[:5])}")
-            return
-    print(f"[check] files={len(files)} input_path={INPUT_PATH}")
-    topics_all = [q.get("topic", "") for q in QUERIES]
-    topics = list(topics_all)
-    if args.topics:
-        tokens = [t.strip() for t in str(args.topics).split(",") if t.strip()]
-        selected: List[str] = []
-        for tok in tokens:
-            if tok.isdigit():
-                idx = int(tok)
-                if 0 <= idx < len(topics_all):
-                    selected.append(topics_all[idx])
-            else:
-                sel = [t for t in topics_all if tok.lower() in t.lower()]
-                selected.extend(sel)
-        topics = list(dict.fromkeys(selected)) or topics_all
-    max_conc = int(args.concurrency if args.concurrency is not None else (CFG_CONCURRENCY if isinstance(CFG_CONCURRENCY, int) else 3))
+    print(f"[check] files={len(files)} input_path={INPUT_PATH} parse_path={PARSE_PATH}")
+    topics = _select_topics(args.topics)
+    max_conc = args.concurrency if args.concurrency is not None else CONCURRENCY
     print(f"[check] topics={len(topics)} concurrency={max_conc}")
 
-    def _process_file(file_stem: str) -> None:
-        print(f"\nProcessing file: {file_stem}")
-        try:
-            print(f"[parse] {file_stem}: starting markdown parsing")
-        except Exception:
-            pass
-        query_engine = VectorQueryEngineCreator(
-            llama_parse_api_key=LLAMA_CLOUD_API_KEY,
-            cohere_api_key=os.getenv('COHERE_API_KEY',''),
-            input_path=INPUT_PATH,
-            storage_path=STORAGE_PATH,
-            cohere_rerank=False,
-            embedding_model_name=EMBEDDING_MODEL,
-            response_mode="compact",
-        ).get_query_engine(file_stem)
-        try:
-            print(f"[engine] {file_stem}: query engine ready")
-        except Exception:
-            pass
-
-        trace = recorder.for_file(file_stem)
-        try:
-            print(f"[plan] {file_stem}: planning extraction strategy")
-        except Exception:
-            pass
-        plan = _plan_topics_enhanced(Settings.llm, file_stem, topics)
-        try:
-            print(f"[plan] {file_stem}: groups={len(plan.get('groups') or [])} order_len={len(plan.get('order') or [])}")
-        except Exception:
-            pass
-        try:
-            trace.record(
-                "plan",
-                {
-                    "order": plan.get("order"),
-                    "groups": plan.get("groups"),
-                    "queries_by_topic": plan.get("queries_by_topic"),
-                    "prefer": (plan.get("guide", {}) or {}).get("prefer"),
-                    "avoid": (plan.get("guide", {}) or {}).get("avoid"),
-                    "gist_preview": (plan.get("gist") or "")[:600],
-                },
-                step="plan",
-            )
-        except Exception:
-            pass
-        out_dir = os.path.join(output_path, file_stem)
-        os.makedirs(out_dir, exist_ok=True)
-
-        # Determine concrete topic list to process (ignore avoid list to prevent empty answers)
-        ordered = [t for t in plan.get("order", topics) if t in topics]
-        if not ordered:
-            ordered = list(topics)
-
-        try:
-            print(f"[execute] {file_stem}: executing queries — please wait…")
-        except Exception:
-            pass
-        result = run_agent_grouped(file_stem, query_engine, ordered, plan, out_dir=out_dir)
-        # Quick result stats
-        try:
-            payload_dbg = (result or {}).get("extracted_data", {})
-            answered = sum(1 for v in (payload_dbg or {}).values() if (v or {}).get("answer"))
-            print(f"[result] {file_stem}: answered_topics={answered}/{len(ordered)}")
-        except Exception:
-            pass
-        # Save native result
-        try:
-            res_path = os.path.join(out_dir, f"{file_stem}_result.json")
-            with open(res_path, "w", encoding="utf-8") as f:
-                json.dump(result, f, ensure_ascii=False, indent=2)
-            print(f"[save] wrote {res_path}")
-        except Exception as e:
-            print(f"[save-error] result.json: {e}")
-        # Save baseline-compatible result alongside
-        try:
-            payload = (result or {}).get("extracted_data", {})
-            baseline_like = _to_baseline_compatible_results(file_stem, ordered, payload)
-            bl_path = os.path.join(out_dir, f"{file_stem}_baseline_like.json")
-            with open(bl_path, "w", encoding="utf-8") as f:
-                json.dump(baseline_like, f, ensure_ascii=False, indent=2)
-            print(f"[save] wrote {bl_path}")
-        except Exception as e:
-            print(f"[save-error] baseline_like.json: {e}")
-
-    # Process files concurrently (configurable)
-    with ThreadPoolExecutor(max_workers=max_conc) as pool:
-        futs = {pool.submit(_process_file, f): f for f in files}
-        for _ in as_completed(futs):
-            pass
-
-    total = time.time() - start
+    tracker.start()
+    run_all(functools.partial(process_file, topics=topics, output_path=output_path, recorder=recorder), files, max_conc, lambda f: f"paper {f}")  # fmt: skip
     print("END [REACT_EXTRACT]")
-    print(f"Execution time: {total} seconds")
+    print(f"Execution time: {time.time() - start} seconds")
     tracker.write_report(output_path)
-    rep = tracker.report()
-    print(f"Token usage → LLM: {rep.get('total_llm_token_count')} | Embed: {rep.get('total_embedding_token_count')} | Total: {rep.get('total_token_count')}")
-    print(f"Usage report: {os.path.join(output_path, 'usage.json')}")
 
 
 if __name__ == "__main__":
     main()
-
-

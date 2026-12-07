@@ -1,15 +1,14 @@
-llama-index==0.12.52
+# ReAct-ExtrAct with Docling parses and Qwen3-Embedding-4B (Python 3.11). Versions as tested.
 llama-index-core==0.12.52.post1
-openai
-llama-parse==0.6.65
-pandas
-llama-index-embeddings-huggingface==0.5.5
-langchain-huggingface
-langchain-openai
-llama-index-embeddings-openai==0.3.1
-llama-index-llms-openai-like==0.4.0
-llama-index-llms-ollama
-llama-index-embeddings-ollama
-streamlit
-llama-index-llms-openrouter
-python-dotenv
+llama-index-llms-openai-like==0.4.0       # OpenRouter (qwen/qwen3.5-9b)
+llama-index-llms-openai==0.4.7
+llama-index-llms-ollama==0.6.2            # API=ollama
+llama-index-embeddings-ollama==0.6.0      # EMBEDDING_API=ollama (qwen3-embedding:4b)
+httpx==0.29.0                             # OpenRouter embeddings (utils/models.py)
+streamlit>=1.68,<2                        # ui.py + ui/: st.iframe, width=, shortcut= (tested with 1.68.0)
+openpyxl>=3.1                             # ui/: .xlsx export
+pypdfium2>=4.30                           # ui/pdf_pages.py: the PDF pages, with the passages marked
+pillow>=10                                # ui/pdf_pages.py: drawing the marks
+pydantic>=2.7                             # ui/model.py: the UI's records
+# Only to parse a PDF that has no cached parse in PARSE_PATH (utils/docling_index.parse_pdf):
+# docling>=2.154,<3
